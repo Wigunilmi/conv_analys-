@@ -1,9 +1,0 @@
-.git/
-.venv/
-.tmp/
-.env*
-data/
-api.txt
-backend/tests/
-test/
-архив интегратора (заира)/
