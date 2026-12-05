@@ -34,7 +34,12 @@ def create_app(db_path=None, organizers_transport=None):
     async def lifespan(application):
         target = application.state.database_path
         await run_in_threadpool(check_postgres_schema if is_postgres(target) else migrate, target)
-        yield
+        try:
+            yield
+        finally:
+            pool = getattr(application.state, "redis_pool", None)
+            if pool is not None and hasattr(pool, "aclose"):
+                await pool.aclose()
 
     application = FastAPI(lifespan=lifespan)
     application.state.database_path = db_path if db_path is not None else database_path()

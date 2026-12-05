@@ -8,7 +8,11 @@ from .database import connect, seed_demo
 from .postgres import PostgresDatabase, is_postgres
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MIGRATIONS = [
+    (1, "001_initial.sql"),
+    (2, "002_batch_jobs.sql"),
+]
 
 
 def migrate_postgres(target):
@@ -18,19 +22,21 @@ def migrate_postgres(target):
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)")
         versions = {row[0] for row in connection.execute("SELECT version FROM schema_migrations")}
-        if versions - {SCHEMA_VERSION}:
+        expected = {version for version, _ in MIGRATIONS}
+        if versions - expected:
             raise RuntimeError("Unsupported PostgreSQL schema version")
-        if SCHEMA_VERSION not in versions:
-            statement = (Path(__file__).parent / "migrations" / "postgres" / "001_initial.sql").read_text(encoding="utf-8")
-            connection.execute(statement)
-            connection.execute("INSERT INTO schema_migrations VALUES (?)", (SCHEMA_VERSION,))
+        for version, filename in MIGRATIONS:
+            if version not in versions:
+                statement = (Path(__file__).parent / "migrations" / "postgres" / filename).read_text(encoding="utf-8")
+                connection.execute(statement)
+                connection.execute("INSERT INTO schema_migrations VALUES (?)", (version,))
 
 
 def check_postgres_schema(target):
     try:
         with connect(target) as connection:
             versions = {row[0] for row in connection.execute("SELECT version FROM schema_migrations")}
-        if versions != {SCHEMA_VERSION}:
+        if versions != {version for version, _ in MIGRATIONS}:
             raise RuntimeError
     except Exception:
         raise RuntimeError("PostgreSQL schema unavailable; run python -m backend.migrate_postgres") from None

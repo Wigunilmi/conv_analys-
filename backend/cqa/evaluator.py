@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from .facts import extract_facts, facts_text
 from .sanitize import sanitize
@@ -72,6 +75,21 @@ def build_prompt(conv: dict, checklist: dict, facts: dict | None = None, example
 
 
 _JSON_MODE = {"on": os.getenv("LLM_JSON_MODE", "1") != "0"}
+_SEMAPHORE_LOCK = threading.Lock()
+_SEMAPHORE: tuple[int, threading.Semaphore] | None = None
+
+
+class _RetryableLLMError(RuntimeError):
+    """Transient LLM API error eligible for exponential backoff retry."""
+
+
+def _llm_semaphore() -> threading.Semaphore:
+    global _SEMAPHORE
+    limit = max(1, int(os.getenv("LLM_CONCURRENCY", "4")))
+    with _SEMAPHORE_LOCK:
+        if _SEMAPHORE is None or _SEMAPHORE[0] != limit:
+            _SEMAPHORE = (limit, threading.Semaphore(limit))
+        return _SEMAPHORE[1]
 
 
 def extract_json(text: str) -> str:
@@ -91,8 +109,17 @@ def _post(prompt: dict) -> dict:
         payload["response_format"] = {"type": "json_object"}
     req = urllib.request.Request(f"{os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')}/chat/completions", data=json.dumps(payload).encode(),
                                  headers={"content-type": "application/json", "authorization": f"Bearer {os.getenv('LLM_API_KEY')}"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.loads(r.read())
+    timeout = float(os.getenv("LLM_TIMEOUT", "60"))
+    with _llm_semaphore():
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+
+def _raise_http_error(err: urllib.error.HTTPError, body: str) -> None:
+    msg = f"LLM {err.code}: {body}"
+    if err.code == 429 or err.code >= 500:
+        raise _RetryableLLMError(msg) from err
+    raise RuntimeError(msg) from err
 
 
 def _call_once(prompt: dict) -> dict:
@@ -105,27 +132,26 @@ def _call_once(prompt: dict) -> dict:
             try:
                 j = _post(prompt)
             except urllib.error.HTTPError as e2:
-                raise RuntimeError(f"LLM {e2.code}: {e2.read()[:300]!r}") from e2
+                _raise_http_error(e2, e2.read()[:300].decode("utf-8", "replace"))
         else:
-            raise RuntimeError(f"LLM {e.code}: {body}") from e
+            _raise_http_error(e, body)
     text = (j.get("choices") or [{}])[0].get("message", {}).get("content") or ""
     try:
         parsed = json.loads(extract_json(text))
     except json.JSONDecodeError as e:
-        raise RuntimeError("LLM returned invalid JSON") from e
+        raise _RetryableLLMError("LLM returned invalid JSON") from e
     return {"json": parsed, "text": text, "usage": j.get("usage") or {}}
 
 
+@retry(
+    retry=retry_if_exception_type((_RetryableLLMError, urllib.error.URLError, TimeoutError, OSError)),
+    wait=wait_exponential(multiplier=1, min=1, max=30),
+    stop=stop_after_attempt(5),
+    sleep=lambda seconds: time.sleep(seconds),
+    reraise=True,
+)
 def _call(prompt: dict) -> dict:
-    for attempt in range(6):
-        try:
-            return _call_once(prompt)
-        except (RuntimeError, urllib.error.URLError) as e:
-            transient = re.search(r"LLM (429|5\d\d)|invalid JSON", str(e)) or isinstance(e, urllib.error.URLError)
-            if attempt == 5 or not transient:
-                raise
-            time.sleep(min(30, 2 * 2 ** attempt))
-    raise RuntimeError("unreachable")
+    return _call_once(prompt)
 
 
 def _one_run(conv: dict, checklist: dict, prompt: dict) -> dict:

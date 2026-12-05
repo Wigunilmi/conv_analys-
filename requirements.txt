@@ -3,3 +3,5 @@ uvicorn
 pytest
 httpx
 psycopg[binary]>=3.2,<4
+tenacity
+arq
