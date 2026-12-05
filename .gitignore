@@ -1,10 +1,14 @@
 .venv/
 /.venv/
 /.tmp/
+.vscode/
+.pytest_cache/
 __pycache__/
 *.py[cod]
 fastapi-migration-plan.md
 /data/*.sqlite3*
-/.env
+*.db
+*.sqlite3
+.env
 /.env.*
 /api.txt

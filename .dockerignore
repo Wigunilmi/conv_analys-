@@ -1,0 +1,15 @@
+.git
+.venv
+.env
+.env.*
+!.env.example
+__pycache__
+*.py[cod]
+.pytest_cache
+.vscode
+.tmp
+data/*.sqlite3*
+*.db
+*.sqlite3
+fastapi-migration-plan.md
+api.txt

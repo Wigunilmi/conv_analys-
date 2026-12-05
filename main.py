@@ -21,11 +21,12 @@ from backend.security import ApiTokenMiddleware, validate_origin
 def create_app(db_path=None, organizers_transport=None):
     token = os.environ.get("API_AUTH_TOKEN")
     origin = os.environ.get("FRONTEND_ORIGIN")
-    if os.environ.get("VERCEL"):
+    is_production = os.environ.get("APP_ENV") == "production" or bool(os.environ.get("VERCEL"))
+    if is_production:
         if not token or len(token) < 32:
-            raise RuntimeError("Set API_AUTH_TOKEN with at least 32 characters on Vercel")
+            raise RuntimeError("Set API_AUTH_TOKEN with at least 32 characters in production")
         if not origin:
-            raise RuntimeError("FRONTEND_ORIGIN is required on Vercel")
+            raise RuntimeError("FRONTEND_ORIGIN is required in production")
     if origin:
         validate_origin(origin)
 
