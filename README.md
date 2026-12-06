@@ -103,9 +103,24 @@ curl -X POST "http://localhost:8000/api/appeals/ap_.../decide" \
 
 ## Локальный запуск тестов и линтера
 
+> Если виртуальное окружение `.venv` уже создано, пропустите первый шаг с `venv` (перезапись запущенного `.venv\Scripts\python.exe` в Windows вызовет ошибку доступа).
+
+### Linux / macOS
+
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt ruff
-.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff check --config backend/pyproject.toml .
 cd backend && PYTHONUTF8=1 ../.venv/bin/python -m pytest -q
+```
+
+### Windows (PowerShell)
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt ruff
+.\.venv\Scripts\python.exe -m ruff check --config backend/pyproject.toml .
+Set-Location backend
+$env:PYTHONUTF8 = "1"
+..\.venv\Scripts\python.exe -m pytest -q
 ```
