@@ -105,6 +105,16 @@ curl -X POST "http://localhost:8000/api/appeals/ap_.../decide" \
 
 > Если виртуальное окружение `.venv` уже создано, пропустите первый шаг с `venv` (перезапись запущенного `.venv\Scripts\python.exe` в Windows вызовет ошибку доступа).
 
+### Сквозная проверка API
+
+Запустите FastAPI-сервер и worker (для пакетной оценки нужен Redis), затем выполните из корня проекта:
+
+```bash
+python scripts/smoke_test.py
+```
+
+Скрипт использует `http://localhost:8000` по умолчанию. URL можно задать через `BASE_URL` или аргумент `--base-url`; если в `.env` или окружении задан `API_AUTH_TOKEN`, он будет передан как Bearer-токен.
+
 ### Linux / macOS
 
 ```bash
