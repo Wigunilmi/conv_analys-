@@ -112,16 +112,16 @@ async def write_response(function, request, *args):
         return JSONResponse(status_code=500, content={"error": "Could not save appeal"})
 
 
-@router.get("/api/appeals")
+@router.get("/api/appeals", summary="List appeals")
 async def get_appeals(request: Request, status: str | None = None):
     return await run_in_threadpool(list_appeals, request.app.state.database_path, status)
 
 
-@router.post("/api/appeals")
+@router.post("/api/appeals", summary="Create an appeal")
 async def post_appeal(body: dict, request: Request):
     return await write_response(create_appeal, request, body)
 
 
-@router.post("/api/appeals/{appeal_id}/decide")
+@router.post("/api/appeals/{appeal_id}/decide", summary="Decide on an appeal")
 async def post_decision(appeal_id: str, body: dict, request: Request):
     return await write_response(decide_appeal, request, appeal_id, body)

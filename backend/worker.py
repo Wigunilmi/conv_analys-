@@ -1,6 +1,7 @@
 """ARQ Redis worker for background batch evaluation jobs."""
 
 import os
+from typing import ClassVar
 
 from arq.connections import RedisSettings
 from starlette.concurrency import run_in_threadpool
@@ -23,6 +24,6 @@ async def run_batch_job(ctx, batch_id: str, jobs: list, concurrency: int):
 
 
 class WorkerSettings:
-    functions = [run_batch_job]
+    functions: ClassVar[list] = [run_batch_job]
     on_startup = startup
     redis_settings = RedisSettings.from_dsn(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))

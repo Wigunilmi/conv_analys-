@@ -165,3 +165,105 @@ def test_different_active_checklist_marks_outdated(client, database):
         connection.execute("UPDATE channel_checklists SET checklist_id = 'replacement'")
     row = client.get("/api/conversations").json()[0]
     assert row["outdated"] is True and row["checklist_id"] == "chat" and row["total"] == 100
+
+
+def test_upload_valid_json_dataset(client):
+    payload = [
+        {
+            "conversation_id": "up-json-1",
+            "channel": "agent chat",
+            "language": "RU",
+            "transcript": [
+                {"timestamp": "00:00", "speaker": "client", "text": "Привет"},
+                {"timestamp": "00:05", "speaker": "operator", "text": "Здравствуйте!"},
+            ],
+        },
+        {
+            "conversation_id": "up-json-2",
+            "channel": "voice call",
+            "transcript": [{"speaker": "client", "text": "Алло"}],
+        },
+    ]
+    response = client.post(
+        "/api/conversations/upload?group_id=UPLOADED",
+        files={"file": ("dataset.json", json.dumps(payload).encode("utf-8"), "application/json")},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "loaded": 2,
+        "group_id": "UPLOADED",
+        "conversation_ids": ["up-json-1", "up-json-2"],
+    }
+    rows = client.get("/api/conversations?group=UPLOADED").json()
+    assert [row["conversation_id"] for row in rows] == ["up-json-1", "up-json-2"]
+
+    auto_resp = client.post(
+        "/api/conversations/upload",
+        files={"file": ("auto.json", json.dumps([payload[0]]).encode("utf-8"), "application/json")},
+    )
+    assert auto_resp.status_code == 200
+    assert auto_resp.json()["group_id"].startswith("upload_")
+
+
+def test_upload_valid_csv_dataset(client):
+    csv_body = (
+        "conversation_id,channel,language,timestamp,speaker,text\n"
+        "up-csv-1,agent chat,RU,00:00,client,Где тарифы?\n"
+        "up-csv-1,agent chat,RU,00:10,operator,В разделе Тарифы.\n"
+        "up-csv-2,voice call,EN,00:00,client,Hello\n"
+    )
+    response = client.post(
+        "/api/conversations/upload?group_id=CSV_GRP",
+        files={"file": ("dataset.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "loaded": 2,
+        "group_id": "CSV_GRP",
+        "conversation_ids": ["up-csv-1", "up-csv-2"],
+    }
+    card = client.get("/api/conversations/up-csv-1").json()
+    assert len(card["conversation"]["transcript"]) == 2
+    assert card["conversation"]["transcript"][1]["speaker"] == "operator"
+
+
+def test_upload_invalid_datasets_and_auth(tmp_path, monkeypatch):
+    path = tmp_path / "upload_err.sqlite3"
+    migrate(path)
+    with TestClient(create_app(path)) as local_client:
+        bad_ext = local_client.post(
+            "/api/conversations/upload",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert bad_ext.status_code == 400
+
+        bad_json = local_client.post(
+            "/api/conversations/upload",
+            files={"file": ("broken.json", b"{not valid json", "application/json")},
+        )
+        assert bad_json.status_code == 400
+
+        invalid_record = [
+            {"conversation_id": "ok-1", "channel": "agent chat", "transcript": [{"speaker": "client", "text": "Hi"}]},
+            {"conversation_id": "bad-2", "channel": "agent chat", "transcript": []},
+        ]
+        bad_schema = local_client.post(
+            "/api/conversations/upload",
+            files={"file": ("invalid.json", json.dumps(invalid_record).encode("utf-8"), "application/json")},
+        )
+        assert bad_schema.status_code == 422
+        assert "Record #2" in bad_schema.json()["error"]
+
+        bad_csv_cols = local_client.post(
+            "/api/conversations/upload",
+            files={"file": ("bad.csv", b"id,text\n1,hi\n", "text/csv")},
+        )
+        assert bad_csv_cols.status_code == 400
+
+    monkeypatch.setenv("API_AUTH_TOKEN", "test-only-token-with-at-least-32-characters")
+    with TestClient(create_app(path)) as auth_client:
+        unauth = auth_client.post(
+            "/api/conversations/upload",
+            files={"file": ("a.json", b"[]", "application/json")},
+        )
+        assert unauth.status_code == 401

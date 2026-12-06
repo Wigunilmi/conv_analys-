@@ -149,21 +149,21 @@ async def write_response(function, request, *args):
         return JSONResponse(status_code=500, content={"error": "Could not save checklist"})
 
 
-@router.get("/api/checklists")
+@router.get("/api/checklists", summary="List checklist sets")
 async def get_checklists(request: Request):
     return await run_in_threadpool(checklist_sets, request.app.state.database_path)
 
 
-@router.post("/api/checklists")
+@router.post("/api/checklists", summary="Create a checklist set")
 async def post_checklists(body: dict, request: Request):
     return await write_response(create_set, request, body)
 
 
-@router.post("/api/checklists/{checklist_id}/versions")
+@router.post("/api/checklists/{checklist_id}/versions", summary="Create and activate a new checklist version")
 async def post_version(checklist_id: str, body: dict, request: Request):
     return await write_response(create_version, request, checklist_id, body)
 
 
-@router.post("/api/checklists/{checklist_id}/activate")
+@router.post("/api/checklists/{checklist_id}/activate", summary="Activate a checklist version or channels")
 async def post_activate(checklist_id: str, body: dict, request: Request):
     return await write_response(activate_set, request, checklist_id, body)

@@ -154,7 +154,7 @@ async def _get_redis_pool(request: Request):
     return pool
 
 
-@router.post("/api/evaluate-batch", status_code=202)
+@router.post("/api/evaluate-batch", status_code=202, summary="Enqueue batch evaluation")
 async def evaluate_batch(body: BatchRequest, request: Request):
     try:
         concurrency = body.concurrency if body.concurrency is not None else int(os.environ.get("LLM_CONCURRENCY", "4"))
@@ -179,7 +179,7 @@ async def evaluate_batch(body: BatchRequest, request: Request):
     )
 
 
-@router.get("/api/batches/{batch_id}")
+@router.get("/api/batches/{batch_id}", summary="Get batch job status")
 async def batch_status(batch_id: str, request: Request):
     job = await run_in_threadpool(get_batch_job, request.app.state.database_path, batch_id)
     if job is None:

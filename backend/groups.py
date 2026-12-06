@@ -65,7 +65,7 @@ def save_group(path, group_id, records):
     return len(records)
 
 
-@router.post("/api/groups/{gid}/load")
+@router.post("/api/groups/{gid}/load", summary="Load conversation group from organizers API")
 async def load_group(gid: str, request: Request):
     base_url = os.environ.get("CQA_API_URL")
     if not base_url:

@@ -102,7 +102,7 @@ def save_evaluation(path, context, output, elapsed_ms):
     return view
 
 
-@router.post("/api/evaluate")
+@router.post("/api/evaluate", summary="Evaluate a single conversation")
 async def evaluate_conversation(body: EvaluateRequest, request: Request):
     path = request.app.state.database_path
     try:

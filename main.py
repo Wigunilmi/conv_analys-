@@ -41,15 +41,22 @@ def create_app(db_path=None, organizers_transport=None):
             if pool is not None and hasattr(pool, "aclose"):
                 await pool.aclose()
 
-    application = FastAPI(lifespan=lifespan)
+    application = FastAPI(title="CQA Backend API", version="1.0.0", lifespan=lifespan)
     application.state.database_path = db_path if db_path is not None else database_path()
     application.state.organizers_transport = organizers_transport
     bearer = HTTPBearer(scheme_name="BearerAuth", auto_error=False,
                         description="API service token. Enter only the token; Swagger UI adds the Bearer prefix.")
     # This dependency documents/extracts the header only. The existing middleware
     # remains responsible for validating the token and preserving local no-token mode.
-    for api_router in (router, groups_router, conversations_router, checklists_router, batch_router, appeals_router):
-        application.include_router(api_router, dependencies=[Security(bearer)])
+    for api_router, tag in (
+        (router, "Evaluations"),
+        (batch_router, "Batches"),
+        (conversations_router, "Conversations"),
+        (groups_router, "Conversations"),
+        (checklists_router, "Checklists"),
+        (appeals_router, "Appeals"),
+    ):
+        application.include_router(api_router, tags=[tag], dependencies=[Security(bearer)])
     if token:
         application.add_middleware(ApiTokenMiddleware, token=token)
     if origin:
@@ -57,7 +64,7 @@ def create_app(db_path=None, organizers_transport=None):
         application.add_middleware(CORSMiddleware, allow_origins=[origin], allow_methods=["GET", "POST"],
                                    allow_headers=["Content-Type", "Authorization"], allow_credentials=False)
 
-    @application.get("/health")
+    @application.get("/health", tags=["System"], summary="Health check")
     async def health():
         return {"status": "ok"}
 

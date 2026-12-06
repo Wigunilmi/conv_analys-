@@ -1,293 +1,111 @@
-# CQA · backend (ветка `backend`, FastAPI)
+# Conversation Quality Assessment (CQA) API
 
-Серверная часть: `main.py` (`main:app`), маршруты в `backend/`, оценщик `backend/cqa/`, миграции SQLite и Postgres,
-тесты `backend/tests/`. Общая инструкция — запуск всей системы, подключение фронта, проверка, финальная группа — в
-[главном README (ветка main)](https://github.com/Wigunilmi/data-challenge-bioc-team/blob/main/README.md).
-Задеплоенный API: `https://data-challenge-bioc-team.vercel.app` (публичны `/health` и `/docs`, `/api/*` — по Bearer-токену).
+Backend-сервис на **FastAPI** для автоматической оценки качества диалогов службы поддержки (чаты и голосовые звонки) с помощью LLM по версионируемым чек-листам и встроенной системой апелляций.
 
-## Быстрый старт (macOS / Linux, из корня ветки)
+## Основные возможности
+
+- **Оценка диалогов через LLM**: детерминированное извлечение фактов (`backend/cqa/facts.py`) → оценка LLM по критериям чек-листа (`backend/cqa/evaluator.py`) → санитизация и расчёт итоговых баллов (`backend/cqa/scoring.py`). Без `LLM_API_KEY` работает автономный `MOCK`-режим.
+- **Устойчивость к сбоям LLM API**: экспоненциальные ретраи (`tenacity`) на таймауты, сетевые ошибки и коды `429` / `5xx`, ограничение параллелизма (`asyncio.Semaphore` + семафор в клиенте) и изоляция ошибок по каждому диалогу.
+- **Асинхронная пакетная обработка**: `POST /api/evaluate-batch` ставит задачу в очередь **Redis (`arq`)** и возвращает `202 Accepted` с `batch_id`, а фоновый воркер сохраняет оценки и обновляет прогресс в БД.
+- **Версионируемые чек-листы и апелляции**: изменение чек-листа не пересчитывает исторические оценки; операторы могут подавать апелляции (`open` → `upheld` / `changed`), которые динамически учитываются в `final_results`.
+- **Загрузка пользовательских датасетов**: импорт диалогов в форматах **CSV** и **JSON** с Pydantic-валидацией через `POST /api/conversations/upload`.
+
+## Стек технологий
+
+- **Python 3.14** · **FastAPI** · **Pydantic v2** · **Uvicorn**
+- **PostgreSQL 16** (`psycopg 3`) / локальный **SQLite**
+- **Redis 7** + **ARQ** (асинхронная очередь фоновых задач)
+- **Tenacity** (exponential backoff ретраи для LLM API)
+- **Docker** & **Docker Compose** · **GitHub Actions** (`ruff`, `pytest`, `docker build`)
+
+## Архитектура
+
+```mermaid
+flowchart LR
+    Client["Client / Swagger UI"] -->|"HTTP + Bearer Token"| API["FastAPI (api)"]
+    API -->|"Read / Write"| DB[("PostgreSQL 16")]
+    API -->|"Enqueue job (202 Accepted)"| Redis[("Redis 7")]
+    Redis -->|"Consume batch_job"| Worker["ARQ Worker (worker)"]
+    Worker -->|"Save evaluations & progress"| DB
+    Worker -->|"Bounded concurrency + Tenacity retries"| LLM["OpenAI-compatible LLM API"]
+```
+
+## Быстрый запуск (Docker Compose)
+
+1. Скопируйте `.env.example` в `.env` и при необходимости заполните `LLM_API_KEY` и `API_AUTH_TOKEN` (минимум 32 символа при `APP_ENV=production`):
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000   # SQLite data/cqa.sqlite3, без токена, MOCK без LLM_API_KEY
-curl http://127.0.0.1:8000/health                                           # {"status":"ok"}; Swagger: http://127.0.0.1:8000/docs
-cd backend && PYTHONUTF8=1 ../.venv/bin/python -m pytest -q                 # тесты
+cp .env.example .env
 ```
 
-Для загрузки групп задайте `CQA_API_URL` (GET-ссылка организаторов без `group_id`); чек-листы чатов и звонков в чистую
-базу добавляет `node tools/seed-backend.mjs http://127.0.0.1:8000` из ветки `frontend`. Команды для Windows PowerShell — ниже.
-Переменные окружения перечислены в [DEPLOY_VERCEL.md](./DEPLOY_VERCEL.md#имена-переменных-окружения).
+2. Поднимите сервисы (`db`, `redis`, `api`, `worker`) и примените миграции PostgreSQL:
 
-## Vercel и Neon
-
-[Инструкция деплоя FastAPI и миграций Postgres](./DEPLOY_VERCEL.md).
-`DATABASE_URL` выбирает PostgreSQL; без него локальный запуск использует прежний
-SQLite. На Vercel SQLite запрещён, миграции Postgres запускаются отдельной командой
-`python -m backend.migrate_postgres`, а не при старте функции.
-`FRONTEND_ORIGIN` задаёт точный CORS origin; `API_AUTH_TOKEN` защищает все `/api/*`
-через Bearer-заголовок. На Vercel оба параметра обязательны. Локально без токена
-API сохраняет прежний доступ. Ключи, токены и строки подключения не печатаются.
-
-## Проверка чистого клона
-
-08.11.2026 чистый клон ветки (коммит `e32ef42`) проверен на Linux с Python 3.13: установка из `requirements.txt`,
-`pytest` — **568 passed, 3 skipped** (интеграция Postgres пропускается без `TEST_DATABASE_URL`), запуск Uvicorn,
-`/health`, `/docs`, OpenAPI со схемой `BearerAuth`; через фронт — загрузка DEV, список, карточка, оценка и батч в MOCK-режиме.
-07.11.2026 проверка на Windows / Python 3.14.6 (коммит `f0d9953`): **556 passed**.
-
-[Чек-лист приёмки для фронтендера](./FRONTEND_CHECKLIST.md): сценарий приёмки на синтетической группе и сверка с контрактом.
-Реализовано 12 маршрутов контракта; недостающие (`/api/health`, `/api/groups`, аудио, `/api/export`, ручная загрузка
-`POST /api/conversations`) фронт закрывает своим прокси, кроме ручной загрузки. Фронт ходит в API через серверный прокси
-с Bearer-токеном, поэтому браузеру CORS не нужен; `FRONTEND_ORIGIN` нужен для прямых браузерных вызовов.
-
-## Минимальный бэкенд FastAPI
-
-Требуется Python 3.10 или новее. Выполняйте команды из папки проекта в Windows PowerShell.
-
-Установка зависимостей в виртуальное окружение:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```bash
+docker compose up -d --build db redis
+docker compose run --rm api python -m backend.migrate_postgres --seed-demo
+docker compose up --build
 ```
 
-Запуск сервера:
+3. Откройте интерактивную документацию Swagger UI:
+   - API: `http://localhost:8000`
+   - Swagger UI: [`http://localhost:8000/docs`](http://localhost:8000/docs)
+   - Healthcheck: `http://localhost:8000/health`
 
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+## Примеры `curl`-запросов
+
+> Если задан `API_AUTH_TOKEN`, передавайте заголовок `-H "Authorization: Bearer <YOUR_TOKEN>"`.
+
+### 1. Загрузка датасета (JSON / CSV)
+
+```bash
+curl -X POST "http://localhost:8000/api/conversations/upload?group_id=SUPPORT_Q4" \
+  -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  -F "file=@dataset.json"
 ```
 
-Проверка в другом окне PowerShell:
+### 2. Запуск пакетной оценки (фоновая очередь Redis)
 
-```powershell
-$response = Invoke-WebRequest -Uri "http://127.0.0.1:8000/health" -UseBasicParsing
-$response.StatusCode
-$response.Content
+```bash
+curl -X POST "http://localhost:8000/api/evaluate-batch" \
+  -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"group_id": "SUPPORT_Q4", "only_missing": true}'
 ```
 
-Ожидаемый результат: код `200` и тело `{"status":"ok"}`.
-Для остановки сервера нажмите `Ctrl+C` в окне, где он запущен.
+Ответ `202 Accepted`:
 
-## Материалы интегратора
-
-Исходные материалы Заира находятся в [архив интегратора (заира)](./архив%20интегратора%20(заира)/).
-Контракт API: [API_CONTRACT.md](./архив%20интегратора%20(заира)/API_CONTRACT.md).
-Работайте с исходными материалами из этой папки; временные копии не являются частью приложения.
-
-Сейчас в папке интегратора лежат контракт, сообщения команде, Node-сервер и архив
-`cqa-scaffold.tar.gz`. Из него выборочно перенесены Python-модули в `backend/cqa`,
-тесты в `backend/tests`, настройки `backend/pyproject.toml`, чек-листы в `checklists`,
-промпты в `prompts` и тестовые фикстуры в `test/fixtures`. Структура путей сохранена;
-исходные материалы интегратора не изменены. Полная копия архива не создавалась.
-В материалах нет готовой точки входа FastAPI: для текущего приложения используется
-`main:app`. По контракту оценка одного диалога — `POST /api/evaluate` с телом
-`{"conversation_id":"..."}`; маршрут реализован для одного диалога с сохранением в SQLite.
-
-## База данных и оценка одного диалога
-
-Миграция `backend/migrations/001_evaluations.sql` создаёт диалоги, версии чек-листов,
-привязку активной версии к каналу, оценки и результаты критериев. База по умолчанию —
-`data/cqa.sqlite3` (локальная, исключена из Git). Для другого пути задайте
-`$env:CQA_DATABASE_PATH = "C:\path\to\cqa.sqlite3"` перед миграцией и запуском сервера.
-
-Из корня проекта примените миграцию и явно добавьте один синтетический чат
-`synthetic-chat-001` и одну версию чек-листа `chat:1`:
-
-```powershell
-.\.venv\Scripts\python.exe -m backend.database --seed-demo
+```json
+{"batch_id": "batch_9f1c...", "status": "pending", "total": 25}
 ```
 
-Команда без `--seed-demo` применяет только миграции. Миграции также применяются при
-старте FastAPI. Повторный запуск команды не перезаписывает существующие данные.
-Синтетический диалог не использует датасет организаторов.
+### 3. Проверка статуса и прогресса батча
 
-Для локальной проверки в MOCK-режиме перед запуском сервера уберите ключ только
-из окружения текущего окна PowerShell:
-
-```powershell
-Remove-Item Env:LLM_API_KEY -ErrorAction SilentlyContinue
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```bash
+curl "http://localhost:8000/api/batches/batch_9f1c..." \
+  -H "Authorization: Bearer $API_AUTH_TOKEN"
 ```
 
-В другом окне:
+### 4. Создание и решение апелляции
 
-```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/evaluate" `
-    -ContentType "application/json" -Body '{"conversation_id":"synthetic-chat-001"}'
+```bash
+# Создать апелляцию
+curl -X POST "http://localhost:8000/api/appeals" \
+  -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"evaluation_id": "ev_...", "criterion_id": "c01_contact", "comment": "Оператор поздоровался в первом сообщении"}'
+
+# Принять решение по апелляции (uphold или change)
+curl -X POST "http://localhost:8000/api/appeals/ap_.../decide" \
+  -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "change", "answer": "yes", "reason": "Подтверждено по транскрипту"}'
 ```
 
-Успешный ответ — `200` и `View` по контракту. Активный чек-лист выбирается по каналу
-до вызова модели; оценка и все результаты сохраняются одной транзакцией вместе с
-`checklist_id` и `checklist_version`. Итоги вычисляются при формировании ответа и
-в БД не сохраняются. Для неизвестного ID ответ — `404` и
-`{"error":"conversation <id> not loaded"}`. У новой оценки `appeals` пуст,
-`final_results` совпадают с `results`; после решения апелляции View учитывает поправки.
+## Локальный запуск тестов и линтера
 
-API-тесты в `backend/tests/test_api_evaluate.py` используют временные БД и
-подменяют вызов модели. Проверяют ответ и сохранение критериев, откат всей
-транзакции при ошибке, выбор чек-листа по каналу и фиксацию версии до вызова модели.
-Они запускаются той же командой `python -m pytest -q` из `backend` (см. ниже).
-После добавления маршрута: **489 passed in 5.93s**, включая 480 прежних тестов и
-9 новых. Отдельный тест запускает настоящий `evaluate` с подменой транспорта
-модели; настоящий ключ и внешние сервисы не используются. Starlette выдаёт одно
-предупреждение об устаревании `httpx` в TestClient; ошибок тестов нет.
-
-## Апелляции
-
-- `POST /api/appeals` принимает `{evaluation_id, criterion_id, comment, author?}`
-  и возвращает апелляцию со статусом `open`. Комментарий обязателен, пробелы по
-  краям удаляются; автор по умолчанию — `Оператор`.
-- `GET /api/appeals?status=open|upheld|changed` возвращает апелляции от новых к
-  старым, каждую с `conversation_id`. Без фильтра возвращаются все апелляции.
-- `POST /api/appeals/{id}/decide` принимает `{action, reason, answer?|score?|na?}`
-  и возвращает `{appeal, evaluation}`. Причина обязательна; `reviewer` можно задать
-  дополнительно (по умолчанию `Проверяющий`).
-
-`action:change` сохраняет статус `changed` и поправку `decision.result` к критерию.
-`action:uphold` подтверждает исходную оценку, то есть отклоняет апелляцию: статус
-`upheld`, причина и проверяющий сохраняются, результат критерия не меняется.
-Снимок исходного результата хранится в `original`; решение содержит `reason`,
-`reviewer`, `decided_at` и, только для изменения, `result`.
-
-Миграция `backend/migrations/003_appeals.sql` добавляет таблицу апелляций и
-ограничение одной открытой апелляции на пару оценка/критерий. Повторная открытая
-апелляция или повторное решение дают `409`; неизвестная оценка/апелляция — `404`,
-неизвестный критерий или пустой комментарий/причина — `400`. Создание и решение
-сохраняются транзакционно, включая защиту от параллельных запросов.
-
-Оригинальные результаты `results` не перезаписываются. При каждом чтении
-`final_results` собираются из них и сохранённых решений; `totals` и
-`original_totals` считаются по версии чек-листа, закреплённой за оценкой.
-Числовые итоги не сохраняются в БД. Как в эталонном `view()`, если для критерия
-существует несколько апелляций со статусом `changed`, применяется первая в порядке
-создания. Список диалогов возвращает финальный `total`, исходный `original_total`
-и счётчики апелляций последней оценки. История карточки также учитывает решения
-соответствующих оценок. Модель при работе с апелляциями не вызывается.
-
-## Пакетная оценка
-
-`POST /api/evaluate-batch` принимает `{group_id?, only_missing?, concurrency?}` и
-возвращает `{count, ms, cost_usd, results}`. При указанном `group_id` обрабатывается
-вся группа; без него — все загруженные диалоги, без ограничения числа записей.
-
-В начале запроса одним снимком БД фиксируются диалоги и активные наборы/версии
-чек-листов по каналам. Последующая активация другой версии не меняет уже запущенный
-батч. Используется тот же код оценки и сохранения, что в `POST /api/evaluate`.
-
-Параллелизм: `concurrency` из тела запроса, иначе `LLM_CONCURRENCY` из окружения
-FastAPI, иначе **4**. Значение должно быть положительным целым числом. Лимит
-ограничивает число одновременно выполняемых оценок диалогов; очередь не создаёт
-отдельную задачу на каждый диалог сразу.
-
-По умолчанию `only_missing=false`: каждый запуск создаёт новые оценки.
-При `only_missing=true` пропускаются диалоги, у которых уже есть завершённая оценка
-выбранных `checklist_id` и `checklist_version`, включая результат с `total:null`.
-Если такая оценка есть в истории, более поздняя оценка другой версии не мешает её
-учесть. После активации новой версии прежние оценки сохраняются, а диалоги без
-оценки новой версии обрабатываются заново.
-
-Каждый диалог сохраняется отдельной транзакцией. Ошибка модели или БД у одного
-диалога не отменяет остальные: HTTP-ответ батча — `200`, а соответствующий элемент
-имеет `{ok:false,cid,error}`. Успешный элемент — `{ok:true,cid,total,cost_usd}`.
-Результаты идут в исходном порядке; `count` — число выбранных попыток, включая
-неуспешные. Верхний `cost_usd` суммирует успешные оценки и округляется до 4 знаков.
-Пустой или полностью пропущенный батч возвращает `count:0` и `results:[]`.
-
-Пример тела запроса: `{"group_id":"DEV","only_missing":true}`.
-Настройка PowerShell перед запуском сервера: `$env:LLM_CONCURRENCY = "4"`.
-Тесты `backend/tests/test_api_batch.py` используют только подмену модели и временные
-БД с 14 синтетическими диалогами; реальный DEV и реальная модель для батча не вызывались.
-
-## Чек-листы и версии
-
-В текущем `API_CONTRACT.md` используются маршруты во множественном числе:
-
-- `GET /api/checklists` — наборы с `id`, `name`, `channels`, `active`, `versions`
-  и `active_checklist`.
-- `POST /api/checklists` с `{name, channels, checklist, note?}` — новый набор,
-  ответ `{id}`. Указанные каналы переходят новому набору; каждый канал принадлежит
-  только одному набору.
-- `POST /api/checklists/{id}/versions` с `{checklist, note}` — проверка критериев,
-  новая версия и её активация для всех каналов набора, ответ `{version}`.
-- `POST /api/checklists/{id}/activate` с `{version?}` и/или `{channels?}` — выбор
-  сохранённой версии и/или привязка каналов, ответ `{ok:true}`.
-
-Маршруты `/api/checklist` в единственном числе в контракте отсутствуют и не добавлены.
-Изменение критерия передаётся как полный JSON чек-листа в маршрут `/versions`.
-Старая версия и оценки не перезаписываются. Номер следующей версии и переключение
-активности сохраняются одной транзакцией; параллельные изменения получают разные номера.
-
-Миграция `backend/migrations/002_checklist_metadata.sql` сохраняет существующую
-таблицу `checklist_versions` и добавляет метаданные версий и активного набора.
-Она применяется автоматически при старте либо командой
-`.\.venv\Scripts\python.exe -m backend.database`. Для старых версий без записанного
-времени создания `created_at` возвращается как `null`; у новых версий — UTC ISO timestamp.
-
-Новая версия активируется сразу при создании через `/versions`, как указано в
-контракте (`validate, append, make active`). Отдельный `/activate` нужен для выбора
-существующей версии и/или изменения привязки каналов.
-При смене активной версии прежний итог в карточке и истории остаётся рассчитанным
-по версии оценки. Поле `outdated` есть только в строке списка: `true`, если
-сохранённая оценка относится к другому набору или версии. Карточка содержит ровно
-`conversation`, `evaluation` и `history`, без дополнительного поля `outdated`.
-Это чтение не обращается к модели.
-
-## Список и карточка диалога
-
-`GET /api/conversations` возвращает строки списка по контракту; `?group=DEV`
-оставляет только диалоги указанной группы. У диалога без оценки `total`,
-`original_total`, модель и версия чек-листа равны `null`.
-
-`GET /api/conversations/{id}` возвращает `conversation`, последнюю сохранённую
-оценку `evaluation` (или `null`) и `history` от старых оценок к новым.
-Неизвестный ID: `404` с `{"error":"not found"}`.
-
-```powershell
-Invoke-RestMethod "http://127.0.0.1:8000/api/conversations?group=DEV"
-Invoke-RestMethod "http://127.0.0.1:8000/api/conversations/p1-en-001"
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt ruff
+.venv/bin/python -m ruff check .
+cd backend && PYTHONUTF8=1 ../.venv/bin/python -m pytest -q
 ```
-
-GET не вызывает модель и не создаёт оценки. Итоги списка, карточки и каждой записи
-истории пересчитываются из сохранённых критериев по `checklist_id` и
-`checklist_version` соответствующей оценки. Активная версия используется только
-для признака `outdated`; она не заменяет исторический чек-лист при подсчёте.
-В `appeals` возвращаются апелляции оценки; `final_results` учитывают решения,
-а `original_totals` сохраняют доступ к исходному итогу. Счётчики апелляций списка
-относятся к последней оценке диалога.
-
-## Python-тесты интегратора и PowerShell
-
-Тесты запускаются из `backend`. Вместе с ним нужны соседние папки
-`test/fixtures`, `checklists` и `prompts`, уже перенесённые из архива.
-Следующие команды выполняйте из корня проекта:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:PYTHONUTF8 = "1"
-$projectPython = (Resolve-Path .\.venv\Scripts\python.exe).Path
-Push-Location .\backend
-try {
-    & $projectPython -m pytest -q
-} finally {
-    Pop-Location
-}
-```
-
-`PYTHONUTF8=1` включает чтение UTF-8 вместо системной CP1251 в Windows.
-Активация виртуального окружения и изменение ExecutionPolicy не требуются.
-При проверке исходного scaffold 7 ноября 2026 года: **480 passed in 2.15s**.
-Проверка выполнялась во временной копии с Python 3.14.6; исходный код тестов не менялся.
-После выборочного переноса в рабочий проект: **480 passed in 2.62s**
-с `PYTHONUTF8=1`, импорт `evaluate` успешен, `GET /health` вернул `200` и `{"status":"ok"}`.
-
-Проверка импорта из корня проекта в том же окружении, где работает FastAPI:
-
-```powershell
-.\.venv\Scripts\python.exe -c "from fastapi import FastAPI; from backend.cqa.evaluator import evaluate; assert callable(evaluate); print('evaluate import OK')"
-```
-
-Для этих проверок используются только локальные тестовые фикстуры и MOCK-режим;
-датасет организаторов и ключ модели не нужны. Существующий `GET /health` сохранён.
-
-`.venv` и `.tmp` используются только локально и исключены из Git.
