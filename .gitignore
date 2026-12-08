@@ -11,4 +11,5 @@ fastapi-migration-plan.md
 *.sqlite3
 .env
 /.env.*
+!/.env.example
 /api.txt

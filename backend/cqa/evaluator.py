@@ -5,15 +5,19 @@
 
 Pipeline: facts (code) → LLM judge (OpenAI-compatible, strict JSON) → sanitize (+1 repair retry)
 → optional majority vote over LLM_VOTES runs (agreement = confidence) → scoring.py computes numbers.
-No LLM_API_KEY → MOCK heuristics from the same facts (UI works offline).
+No configured LLM API keys → MOCK heuristics from the same facts (UI works offline).
 
-Env: LLM_API_KEY, LLM_BASE_URL (default OpenAI), LLM_MODEL, LLM_VOTES (1), LLM_TEMPERATURE (0),
+Env: LLM_API_KEYS (comma-separated) or LLM_API_KEY, LLM_BASE_URL (default OpenAI), LLM_MODEL, LLM_VOTES (1), LLM_TEMPERATURE (0),
      LLM_PRICE_IN / LLM_PRICE_OUT (USD per 1M tokens, for the cost estimate).
 Prompt texts are shared with the JS reference: /prompts/*.md.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import re
 import threading
@@ -77,10 +81,84 @@ def build_prompt(conv: dict, checklist: dict, facts: dict | None = None, example
 _JSON_MODE = {"on": os.getenv("LLM_JSON_MODE", "1") != "0"}
 _SEMAPHORE_LOCK = threading.Lock()
 _SEMAPHORE: tuple[int, threading.Semaphore] | None = None
+_KEY_POOL_LOCK = threading.Lock()
+_KEY_POOL: KeyPool | None = None
 
 
 class _RetryableLLMError(RuntimeError):
     """Transient LLM API error eligible for exponential backoff retry."""
+
+
+class LLMKeyPoolExhausted(RuntimeError):
+    """No LLM API key is currently available."""
+
+
+def parse_api_keys(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Read comma-separated keys and the legacy single-key setting, preserving order."""
+    settings = os.environ if environ is None else environ
+    configured = [*settings.get("LLM_API_KEYS", "").split(","), settings.get("LLM_API_KEY", "")]
+    return list(dict.fromkeys(key.strip() for key in configured if key.strip()))
+
+
+class KeyPool:
+    """Thread-safe key rotation with permanent disable and temporary cooldown states."""
+
+    def __init__(self, keys: list[str]):
+        self._keys = tuple(keys)
+        self._lock = threading.Lock()
+        self._disabled: set[int] = set()
+        self._cooldown_until: dict[int, float] = {}
+        self._next_index = 0
+
+    def acquire(self, excluded: set[int] | None = None) -> tuple[int, str] | None:
+        excluded = excluded or set()
+        now = time.monotonic()
+        with self._lock:
+            for offset in range(len(self._keys)):
+                index = (self._next_index + offset) % len(self._keys)
+                if index in excluded or index in self._disabled or self._cooldown_until.get(index, 0) > now:
+                    continue
+                self._next_index = (index + 1) % len(self._keys)
+                return index, self._keys[index]
+        return None
+
+    def disable(self, index: int) -> None:
+        with self._lock:
+            self._disabled.add(index)
+
+    def cool_down(self, index: int, seconds: float) -> None:
+        with self._lock:
+            self._cooldown_until[index] = time.monotonic() + max(0, seconds)
+
+
+def _configured_key_pool() -> KeyPool | None:
+    global _KEY_POOL
+    keys = parse_api_keys()
+    if not keys:
+        return None
+    with _KEY_POOL_LOCK:
+        if _KEY_POOL is None or _KEY_POOL._keys != tuple(keys):
+            _KEY_POOL = KeyPool(keys)
+        return _KEY_POOL
+
+
+def _retry_after_seconds(error: urllib.error.HTTPError) -> float:
+    value = error.headers.get("Retry-After") if error.headers else None
+    if value:
+        try:
+            seconds = float(value)
+            if math.isfinite(seconds):
+                return max(0, seconds)
+        except ValueError:
+            pass
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, retry_at.timestamp() - time.time())
+        except (OverflowError, TypeError, ValueError):
+            pass
+    return 45
 
 
 def _llm_semaphore() -> threading.Semaphore:
@@ -100,6 +178,9 @@ def extract_json(text: str) -> str:
 
 
 def _post(prompt: dict) -> dict:
+    pool = _configured_key_pool()
+    if pool is None:
+        raise LLMKeyPoolExhausted("LLM_API_KEYS/LLM_API_KEY is not configured") from None
     payload = {
         "model": os.getenv("LLM_MODEL", "gpt-4.1-mini"),
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0")),
@@ -107,19 +188,41 @@ def _post(prompt: dict) -> dict:
     }
     if _JSON_MODE["on"]:
         payload["response_format"] = {"type": "json_object"}
-    req = urllib.request.Request(f"{os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')}/chat/completions", data=json.dumps(payload).encode(),
-                                 headers={"content-type": "application/json", "authorization": f"Bearer {os.getenv('LLM_API_KEY')}"})
     timeout = float(os.getenv("LLM_TIMEOUT", "60"))
-    with _llm_semaphore():
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+    excluded: set[int] = set()
+    while True:
+        selected = pool.acquire(excluded)
+        if selected is None:
+            raise LLMKeyPoolExhausted(
+                "LLM API key pool exhausted: all configured keys are disabled or on cooldown"
+            ) from None
+        index, key = selected
+        req = urllib.request.Request(
+            f"{os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')}/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"content-type": "application/json", "authorization": f"Bearer {key}"},
+        )
+        try:
+            with _llm_semaphore():
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code not in (401, 402, 403, 429):
+                raise
+            error.close()
+            excluded.add(index)
+            if error.code == 429:
+                pool.cool_down(index, _retry_after_seconds(error))
+            else:
+                pool.disable(index)
 
 
-def _raise_http_error(err: urllib.error.HTTPError, body: str) -> None:
-    msg = f"LLM {err.code}: {body}"
+def _raise_http_error(err: urllib.error.HTTPError) -> None:
     if err.code == 429 or err.code >= 500:
-        raise _RetryableLLMError(msg) from err
-    raise RuntimeError(msg) from err
+        raise _RetryableLLMError(f"LLM {err.code}: temporary provider error") from None
+    if err.code in (401, 402, 403):
+        raise RuntimeError(f"LLM {err.code}: credentials rejected") from None
+    raise RuntimeError(f"LLM {err.code}: request failed") from None
 
 
 def _call_once(prompt: dict) -> dict:
@@ -132,9 +235,9 @@ def _call_once(prompt: dict) -> dict:
             try:
                 j = _post(prompt)
             except urllib.error.HTTPError as e2:
-                _raise_http_error(e2, e2.read()[:300].decode("utf-8", "replace"))
+                _raise_http_error(e2)
         else:
-            _raise_http_error(e, body)
+            _raise_http_error(e)
     text = (j.get("choices") or [{}])[0].get("message", {}).get("content") or ""
     try:
         parsed = json.loads(extract_json(text))
@@ -192,7 +295,7 @@ def vote(checklist: dict, runs: list[list[dict]]) -> list[dict]:
 
 def evaluate(conv: dict, checklist: dict, examples: list[dict] | None = None) -> dict:
     facts = extract_facts(conv)
-    if not os.getenv("LLM_API_KEY"):
+    if not parse_api_keys():
         return {**_mock(conv, checklist, facts), "facts": facts, "model": "MOCK (без ключа модели)", "cost_usd": 0, "prompt_version": PROMPT_VERSION}
     prompt = build_prompt(conv, checklist, facts, examples)
     n = max(1, int(os.getenv("LLM_VOTES", "1")))
@@ -242,6 +345,6 @@ def _mock(conv: dict, checklist: dict, f: dict) -> dict:
         elif c.get("na_allowed"):
             r = {**base, "na": True, "na_reason": "MOCK: условие N/A (заглушка до подключения модели)."}
         else:
-            r = {**base, **pas(c, True), "evidence_ids": [ops[-1]["i"]], "explanation": "MOCK: оценка-заглушка, подключите LLM_API_KEY."}
+            r = {**base, **pas(c, True), "evidence_ids": [ops[-1]["i"]], "explanation": "MOCK: оценка-заглушка, подключите LLM_API_KEYS или LLM_API_KEY."}
         results.append(r)
     return {"results": results, "problems": []}
