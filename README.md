@@ -53,9 +53,9 @@ docker compose up --build
 ```
 
 3. Откройте интерактивную документацию Swagger UI:
-   - API: `http://localhost:8000`
-   - Swagger UI: [`http://localhost:8000/docs`](http://localhost:8000/docs)
-   - Healthcheck: `http://localhost:8000/health`
+   - API: `https://convanalys-production.up.railway.app`
+   - Swagger UI: [`https://convanalys-production.up.railway.app/docs`](https://convanalys-production.up.railway.app/docs)
+   - Healthcheck: `https://convanalys-production.up.railway.app/health`
 
 ## Примеры `curl`-запросов
 
@@ -64,7 +64,7 @@ docker compose up --build
 ### 1. Загрузка датасета (JSON / CSV)
 
 ```bash
-curl -X POST "http://localhost:8000/api/conversations/upload?group_id=SUPPORT_Q4" \
+curl -X POST "https://convanalys-production.up.railway.app/api/conversations/upload?group_id=SUPPORT_Q4" \
   -H "Authorization: Bearer $API_AUTH_TOKEN" \
   -F "file=@dataset.json"
 ```
@@ -72,7 +72,7 @@ curl -X POST "http://localhost:8000/api/conversations/upload?group_id=SUPPORT_Q4
 ### 2. Запуск пакетной оценки (фоновая очередь Redis)
 
 ```bash
-curl -X POST "http://localhost:8000/api/evaluate-batch" \
+curl -X POST "https://convanalys-production.up.railway.app/api/evaluate-batch" \
   -H "Authorization: Bearer $API_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"group_id": "SUPPORT_Q4", "only_missing": true}'
@@ -87,7 +87,7 @@ curl -X POST "http://localhost:8000/api/evaluate-batch" \
 ### 3. Проверка статуса и прогресса батча
 
 ```bash
-curl "http://localhost:8000/api/batches/batch_9f1c..." \
+curl "https://convanalys-production.up.railway.app/api/batches/batch_9f1c..." \
   -H "Authorization: Bearer $API_AUTH_TOKEN"
 ```
 
@@ -95,17 +95,28 @@ curl "http://localhost:8000/api/batches/batch_9f1c..." \
 
 ```bash
 # Создать апелляцию
-curl -X POST "http://localhost:8000/api/appeals" \
+curl -X POST "https://convanalys-production.up.railway.app/api/appeals" \
   -H "Authorization: Bearer $API_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"evaluation_id": "ev_...", "criterion_id": "c01_contact", "comment": "Оператор поздоровался в первом сообщении"}'
 
 # Принять решение по апелляции (uphold или change)
-curl -X POST "http://localhost:8000/api/appeals/ap_.../decide" \
+curl -X POST "https://convanalys-production.up.railway.app/api/appeals/ap_.../decide" \
   -H "Authorization: Bearer $API_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action": "change", "answer": "yes", "reason": "Подтверждено по транскрипту"}'
 ```
+
+## Streamlit-интерфейс
+
+Установите зависимости интерфейса и запустите его из корня проекта:
+
+```bash
+python -m pip install -r frontend/requirements.txt
+streamlit run frontend/streamlit_app.py
+```
+
+Адрес API задаётся через `API_BASE_URL` , токен — через `API_AUTH_TOKEN`; оба параметра также можно задать в secrets Streamlit. Для Streamlit Community Cloud укажите `frontend/streamlit_app.py` как **Main file path**, добавьте зависимости из `frontend/requirements.txt` и задайте `API_BASE_URL` и при необходимости `API_AUTH_TOKEN` в настройках Secrets.
 
 ## Локальный запуск тестов и линтера
 
@@ -119,7 +130,7 @@ curl -X POST "http://localhost:8000/api/appeals/ap_.../decide" \
 python scripts/smoke_test.py
 ```
 
-Скрипт использует `http://localhost:8000` по умолчанию. URL можно задать через `BASE_URL` или аргумент `--base-url`; если в `.env` или окружении задан `API_AUTH_TOKEN`, он будет передан как Bearer-токен.
+Скрипт использует `https://convanalys-production.up.railway.app` по умолчанию. URL можно задать через `BASE_URL` или аргумент `--base-url`; если в `.env` или окружении задан `API_AUTH_TOKEN`, он будет передан как Bearer-токен.
 
 ### Linux / macOS
 
