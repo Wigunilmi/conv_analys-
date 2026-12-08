@@ -65,6 +65,25 @@ def migrate(path):
             connection.executescript(sql)
 
 
+def ensure_default_checklist(path):
+    """Seed checklists/chat.json as active 'chat' set if the checklists table is empty."""
+    with connect(path) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("SELECT 1 FROM checklists LIMIT 1").fetchone():
+            return False
+        checklist = json.loads((ROOT / "checklists" / "chat.json").read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        connection.execute("INSERT INTO checklists (id, name) VALUES (?, ?)", ("chat", checklist["name"]))
+        connection.execute("INSERT INTO checklist_versions VALUES (?, ?, ?)",
+                           ("chat", 1, json.dumps(checklist, ensure_ascii=False)))
+        connection.execute("INSERT INTO channel_checklists (channel, checklist_id, active_version) VALUES (?, ?, ?)",
+                           ("agent chat", "chat", 1))
+        connection.execute("INSERT INTO checklist_state VALUES (?, ?)", ("chat", 1))
+        connection.execute("INSERT INTO checklist_version_metadata VALUES (?, ?, ?, ?)",
+                           ("chat", 1, now, "Исходная версия"))
+        return True
+
+
 def seed_demo(path):
     """One synthetic chat and one checklist version; never overwrite existing data."""
     checklist = json.loads((ROOT / "checklists" / "chat.json").read_text(encoding="utf-8"))

@@ -6,8 +6,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backend import evaluations
-from backend.checklists import create_version
-from backend.database import ROOT, connect, migrate, seed_demo
+from backend.checklists import create_set, create_version
+from backend.database import ROOT, connect, ensure_default_checklist, migrate, seed_demo
 from backend.evaluations import load_context, save_evaluation
 from main import create_app
 
@@ -178,3 +178,33 @@ def test_migrate_existing_v1_preserves_versions_and_evaluations(database):
         assert connection.execute("SELECT created_at FROM checklist_version_metadata").fetchone()[0] is None
         assert connection.execute("SELECT COUNT(*) FROM evaluation_results").fetchone()[0] == 8
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
+def test_startup_seeds_default_chat_checklist_only_when_empty(tmp_path):
+    fresh_path = tmp_path / "fresh.sqlite3"
+    with TestClient(create_app(fresh_path)) as fresh_client:
+        items = fresh_client.get("/api/checklists").json()
+        assert len(items) == 1
+        assert items[0]["id"] == "chat"
+        assert items[0]["channels"] == ["agent chat"]
+        assert items[0]["active"] == 1
+
+    custom_path = tmp_path / "custom.sqlite3"
+    migrate(custom_path)
+    create_set(custom_path, {"id": "custom", "channels": ["voice call"], "checklist": checklist()})
+    with TestClient(create_app(custom_path)) as custom_client:
+        items = custom_client.get("/api/checklists").json()
+        assert [item["id"] for item in items] == ["custom"]
+
+
+def test_concurrent_startup_seeds_default_checklist_once(tmp_path):
+    path = tmp_path / "concurrent.sqlite3"
+    migrate(path)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        seeded = list(pool.map(lambda _: ensure_default_checklist(path), range(4)))
+
+    assert sum(seeded) == 1
+    with connect(path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM checklists").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM checklist_versions").fetchone()[0] == 1

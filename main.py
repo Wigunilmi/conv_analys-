@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
-from backend.database import database_path, migrate
+from backend.database import database_path, ensure_default_checklist, migrate
 from backend.evaluations import router
 from backend.groups import router as groups_router
 from backend.conversations import router as conversations_router
@@ -34,6 +34,7 @@ def create_app(db_path=None, organizers_transport=None):
     async def lifespan(application):
         target = application.state.database_path
         await run_in_threadpool(check_postgres_schema if is_postgres(target) else migrate, target)
+        await run_in_threadpool(ensure_default_checklist, target)
         try:
             yield
         finally:
