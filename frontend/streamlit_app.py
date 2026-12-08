@@ -1,3 +1,6 @@
+import csv
+import io
+import json
 import os
 import time
 from typing import Any
@@ -6,6 +9,9 @@ import httpx
 import pandas as pd
 import streamlit as st
 
+MAX_UPLOAD_CONVERSATIONS = 5
+MAX_EVALUATION_RUNS = 3
+
 
 def _configured_value(name: str, default: str = "") -> str:
     try:
@@ -13,6 +19,44 @@ def _configured_value(name: str, default: str = "") -> str:
     except (FileNotFoundError, KeyError):
         secret = None
     return str(secret or os.getenv(name) or default)
+
+
+def _count_uploaded_conversations(filename: str, content: bytes) -> int | None:
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+    if filename.lower().endswith(".json"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            if isinstance(data.get("records"), list):
+                data = data["records"]
+            elif isinstance(data.get("conversations"), list):
+                data = data["conversations"]
+        return len(data) if isinstance(data, list) else None
+
+    if filename.lower().endswith(".csv"):
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames:
+            return None
+        id_field = next(
+            (field for field in reader.fieldnames if field and field.strip() == "conversation_id"),
+            None,
+        )
+        if id_field is None:
+            return None
+        conversation_ids = {
+            value.strip()
+            for row in reader
+            if (value := (row.get(id_field) or "").strip())
+        }
+        return len(conversation_ids)
+
+    return None
 
 
 class APIClient:
@@ -83,33 +127,46 @@ def _upload_and_evaluate(api: APIClient) -> None:
         if uploaded_file is None:
             st.error("Выберите файл .json или .csv.")
         else:
-            params = {"group_id": group_id.strip()} if group_id.strip() else {}
-            payload, error = api.request(
-                "POST",
-                "/api/conversations/upload",
-                params=params,
-                files={
-                    "file": (
-                        uploaded_file.name,
-                        uploaded_file.getvalue(),
-                        uploaded_file.type or "application/octet-stream",
-                    )
-                },
-            )
-            if not _show_error(error):
-                if isinstance(payload, dict):
-                    st.session_state["uploaded_group_id"] = payload.get("group_id", "")
-                    st.success(
-                        f"Загружено диалогов: {payload.get('loaded', 0)}. "
-                        f"Группа: {payload.get('group_id', '—')}."
-                    )
-                else:
-                    st.error("API вернул неожиданный ответ на загрузку.")
+            file_content = uploaded_file.getvalue()
+            conversation_count = _count_uploaded_conversations(uploaded_file.name, file_content)
+            if conversation_count is not None and conversation_count > MAX_UPLOAD_CONVERSATIONS:
+                st.warning("В демо-режиме можно загрузить не более 5 диалогов за один раз.")
+            else:
+                params = {"group_id": group_id.strip()} if group_id.strip() else {}
+                payload, error = api.request(
+                    "POST",
+                    "/api/conversations/upload",
+                    params=params,
+                    files={
+                        "file": (
+                            uploaded_file.name,
+                            file_content,
+                            uploaded_file.type or "application/octet-stream",
+                        )
+                    },
+                )
+                if not _show_error(error):
+                    if isinstance(payload, dict):
+                        st.session_state["uploaded_group_id"] = payload.get("group_id", "")
+                        st.success(
+                            f"Загружено диалогов: {payload.get('loaded', 0)}. "
+                            f"Группа: {payload.get('group_id', '—')}."
+                        )
+                    else:
+                        st.error("API вернул неожиданный ответ на загрузку.")
 
     group_for_evaluation = st.session_state.get("uploaded_group_id", "")
     if group_for_evaluation:
+        evaluation_runs = st.session_state.get("evaluation_runs", 0)
         st.info(f"Последняя загруженная группа: **{group_for_evaluation}**")
-        if st.button("Запустить пакетную оценку", key="start_batch"):
+        st.caption(f"Запусков оценки в этой сессии: {evaluation_runs}/{MAX_EVALUATION_RUNS}")
+        if evaluation_runs >= MAX_EVALUATION_RUNS:
+            st.warning("Достигнут лимит: в демо-режиме доступно не более 3 запусков оценки за сессию.")
+        if st.button(
+            "Запустить пакетную оценку",
+            key="start_batch",
+            disabled=evaluation_runs >= MAX_EVALUATION_RUNS,
+        ):
             payload, error = api.request(
                 "POST",
                 "/api/evaluate-batch",
@@ -121,6 +178,9 @@ def _upload_and_evaluate(api: APIClient) -> None:
                 st.error("API не вернул batch_id для пакетной оценки.")
                 return
 
+            st.session_state["evaluation_runs"] = evaluation_runs + 1
+            if st.session_state["evaluation_runs"] >= MAX_EVALUATION_RUNS:
+                st.warning("Достигнут лимит: в демо-режиме доступно не более 3 запусков оценки за сессию.")
             batch_id = payload["batch_id"]
             st.caption(f"Задача: {batch_id}")
             progress_bar = st.progress(0, text="Ожидание пакетной оценки…")
@@ -403,35 +463,29 @@ def _appeal_decision_form(api: APIClient, appeal: dict[str, Any]) -> None:
 def main() -> None:
     st.set_page_config(page_title="CQA — контроль качества", layout="wide")
     st.title("Контроль качества диалогов")
+    st.session_state.setdefault("evaluation_runs", 0)
 
     with st.sidebar:
         st.header("Подключение к API")
-        base_url = st.text_input(
-            "API Base URL",
-            value=_configured_value("API_BASE_URL", "https://convanalys-production.up.railway.app/"),
-        ).strip()
-        token = st.text_input(
-            "API Auth Token",
-            value=_configured_value("API_AUTH_TOKEN"),
-            type="password",
-        )
+        base_url = _configured_value("API_BASE_URL", "http://localhost:8000")
+        token = _configured_value("API_AUTH_TOKEN")
         api = APIClient(base_url, token)
+        st.caption("Активен публичный демо-режим. Настройки подключения скрыты.")
         if st.button("Проверить API"):
             health, error = api.request("GET", "/health")
             if _show_error(error):
-                st.session_state["api_health"] = (base_url, False)
+                st.session_state["api_health"] = False
             elif isinstance(health, dict) and health.get("status") == "ok":
-                st.session_state["api_health"] = (base_url, True)
+                st.session_state["api_health"] = True
             else:
-                st.session_state["api_health"] = (base_url, False)
+                st.session_state["api_health"] = False
                 st.error("API ответил неожиданным результатом проверки связи.")
 
         health_state = st.session_state.get("api_health")
-        if health_state and health_state[0] == base_url:
-            if health_state[1]:
-                st.success("API доступен")
-            else:
-                st.error("API недоступен")
+        if health_state is True:
+            st.success("API доступен")
+        elif health_state is False:
+            st.error("API недоступен")
         else:
             st.caption("Связь ещё не проверена.")
 
