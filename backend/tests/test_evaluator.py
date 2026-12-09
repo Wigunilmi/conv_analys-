@@ -76,6 +76,41 @@ def test_llm_does_not_retry_on_401(monkeypatch):
     assert calls["n"] == 1
 
 
+def test_llm_http_error_includes_safe_provider_details_and_request_context(monkeypatch):
+    secret = "secret-api-key"
+    monkeypatch.setenv("LLM_API_KEY", secret)
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+    response = {
+        "error": {
+            "code": "model_not_found",
+            "message": f"Unknown model; authorization: Bearer {secret}",
+        }
+    }
+
+    def fake_post(prompt):
+        raise urllib.error.HTTPError(
+            "https://api.example/v1/chat/completions?api_key=" + secret,
+            404,
+            "Not Found",
+            {},
+            io.BytesIO(json.dumps(response).encode()),
+        )
+
+    monkeypatch.setattr(evaluator, "_post", fake_post)
+    with pytest.raises(RuntimeError) as error:
+        evaluator._call_once({"system": "s", "user": "u"})
+
+    message = str(error.value)
+    assert "LLM 404" in message
+    assert "model=test-model" in message
+    assert "https://api.example/v1/chat/completions?api_key=%5BREDACTED%5D" in message
+    assert "error.code=model_not_found" in message
+    assert "error.message=Unknown model" in message
+    assert secret not in message
+    assert "authorization" not in message.lower()
+    assert "Bearer" not in message
+
+
 def test_parse_api_keys_merges_deduplicates_and_preserves_legacy_setting():
     assert evaluator.parse_api_keys({
         "LLM_API_KEYS": " first , second,first,, ",

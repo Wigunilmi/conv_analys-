@@ -23,6 +23,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -217,27 +218,88 @@ def _post(prompt: dict) -> dict:
                 pool.disable(index)
 
 
-def _raise_http_error(err: urllib.error.HTTPError) -> None:
+def _redact_error_value(value: str) -> str:
+    for key in parse_api_keys():
+        for candidate in {key, urllib.parse.quote(key, safe=""), urllib.parse.quote_plus(key, safe="")}:
+            if "%" in candidate:
+                value = re.sub(re.escape(candidate), "[REDACTED]", value, flags=re.I)
+            else:
+                value = value.replace(candidate, "[REDACTED]")
+    value = re.sub(r"(?i)authorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+", "[REDACTED]", value)
+    value = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", value)
+    value = re.sub(r"(?i)(api[_-]?key\s*[:=]\s*)[^\s,;]+", r"\1[REDACTED]", value)
+    return value[:1000]
+
+
+def _safe_error_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    sensitive_params = {
+        "key", "api_key", "api-key", "apikey", "x-api-key", "token", "access_token",
+        "auth", "authorization", "secret", "client_secret", "password", "credential",
+    }
+    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    safe_query = [
+        (name, "[REDACTED]" if name.lower() in sensitive_params else value)
+        for name, value in query
+    ]
+    safe_url = urllib.parse.urlunsplit((
+        parsed.scheme, netloc, parsed.path, urllib.parse.urlencode(safe_query), ""
+    ))
+    for key in parse_api_keys():
+        safe_url = safe_url.replace(key, "[REDACTED]")
+        safe_url = safe_url.replace(urllib.parse.quote(key, safe=""), "[REDACTED]")
+    return safe_url[:1000]
+
+
+def _provider_error_details(body: bytes) -> str:
+    try:
+        response = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return ""
+    error = response.get("error") if isinstance(response, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    details = []
+    code = error.get("code")
+    if isinstance(code, (str, int)):
+        details.append(f"error.code={_redact_error_value(str(code))}")
+    message = error.get("message")
+    if isinstance(message, str):
+        details.append(f"error.message={_redact_error_value(message)}")
+    return "; ".join(details)
+
+
+def _raise_http_error(err: urllib.error.HTTPError, body: bytes | None = None) -> None:
+    if body is None:
+        body = err.read(64 * 1024)
+    model = _redact_error_value(os.getenv("LLM_MODEL", "gpt-4.1-mini"))
+    url = _safe_error_url(err.url) if err.url else "unknown"
+    details = _provider_error_details(body)
+    context = f"model={model}, url={url}"
+    if details:
+        context = f"{context}, {details}"
     if err.code == 429 or err.code >= 500:
-        raise _RetryableLLMError(f"LLM {err.code}: temporary provider error") from None
+        raise _RetryableLLMError(f"LLM {err.code}: temporary provider error ({context})") from None
     if err.code in (401, 402, 403):
-        raise RuntimeError(f"LLM {err.code}: credentials rejected") from None
-    raise RuntimeError(f"LLM {err.code}: request failed") from None
+        raise RuntimeError(f"LLM {err.code}: credentials rejected ({context})") from None
+    raise RuntimeError(f"LLM {err.code}: request failed ({context})") from None
 
 
 def _call_once(prompt: dict) -> dict:
     try:
         j = _post(prompt)
     except urllib.error.HTTPError as e:
-        body = e.read()[:300].decode("utf-8", "replace")
-        if e.code == 400 and _JSON_MODE["on"] and re.search("response_format|json", body, re.I):
+        body = e.read(64 * 1024)
+        body_text = body.decode("utf-8", "replace")
+        if e.code == 400 and _JSON_MODE["on"] and re.search("response_format|json", body_text, re.I):
             _JSON_MODE["on"] = False  # provider without JSON mode: rely on the prompt
             try:
                 j = _post(prompt)
             except urllib.error.HTTPError as e2:
                 _raise_http_error(e2)
         else:
-            _raise_http_error(e)
+            _raise_http_error(e, body)
     text = (j.get("choices") or [{}])[0].get("message", {}).get("content") or ""
     try:
         parsed = json.loads(extract_json(text))
