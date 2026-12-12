@@ -4,8 +4,8 @@ Backend-сервис на **FastAPI** для автоматической оце
 
 ##Demo
 
-https://convanalys-production.up.railway.app/
-
+backend: https://convanalys-production.up.railway.app/docs
+frontend: https://conv-quality-analyser.streamlit.app/
 
 ## Основные возможности
 
