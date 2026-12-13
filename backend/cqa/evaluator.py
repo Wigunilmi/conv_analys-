@@ -31,6 +31,7 @@ from pathlib import Path
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from .facts import extract_facts, facts_text
+from .pii import mask_conversation_pii
 from .sanitize import sanitize
 
 PROMPT_VERSION = "2026-11-07.3"
@@ -58,6 +59,7 @@ def examples_text(examples: list[dict] | None) -> str:
 
 
 def build_prompt(conv: dict, checklist: dict, facts: dict | None = None, examples: list[dict] | None = None) -> dict:
+    conv = mask_conversation_pii(conv)
     facts = facts or extract_facts(conv)
     crit = []
     for c in checklist["criteria"]:

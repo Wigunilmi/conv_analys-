@@ -2,7 +2,6 @@ import csv
 import io
 import json
 import os
-import time
 from typing import Any
 
 import httpx
@@ -64,13 +63,15 @@ class APIClient:
         self.base_url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def request(self, method: str, path: str, **kwargs: Any) -> tuple[Any | None, str | None]:
+    def request(
+        self, method: str, path: str, timeout: float = 30, **kwargs: Any
+    ) -> tuple[Any | None, str | None]:
         try:
             response = httpx.request(
                 method,
                 f"{self.base_url}{path}",
                 headers=self.headers,
-                timeout=30,
+                timeout=timeout,
                 **kwargs,
             )
         except httpx.TimeoutException:
@@ -89,7 +90,7 @@ class APIClient:
                 404: "404: запрошенный ресурс не найден.",
                 422: "422: API отклонил данные запроса.",
                 500: "500: внутренняя ошибка API.",
-                503: "503: API временно недоступен или не удалось поставить задачу в очередь.",
+                503: "503: API временно недоступен.",
             }
             detail = payload.get("detail") or payload.get("error") if isinstance(payload, dict) else None
             message = messages.get(response.status_code, f"HTTP {response.status_code}.")
@@ -148,6 +149,7 @@ def _upload_and_evaluate(api: APIClient) -> None:
                 if not _show_error(error):
                     if isinstance(payload, dict):
                         st.session_state["uploaded_group_id"] = payload.get("group_id", "")
+                        st.session_state["uploaded_conversation_ids"] = payload.get("conversation_ids") or []
                         st.success(
                             f"Загружено диалогов: {payload.get('loaded', 0)}. "
                             f"Группа: {payload.get('group_id', '—')}."
@@ -163,55 +165,70 @@ def _upload_and_evaluate(api: APIClient) -> None:
         if evaluation_runs >= MAX_EVALUATION_RUNS:
             st.warning("Достигнут лимит: в демо-режиме доступно не более 3 запусков оценки за сессию.")
         if st.button(
-            "Запустить пакетную оценку",
+            "Запустить оценку диалогов",
             key="start_batch",
             disabled=evaluation_runs >= MAX_EVALUATION_RUNS,
         ):
-            payload, error = api.request(
-                "POST",
-                "/api/evaluate-batch",
-                json={"group_id": group_for_evaluation},
-            )
-            if _show_error(error):
-                return
-            if not isinstance(payload, dict) or not payload.get("batch_id"):
-                st.error("API не вернул batch_id для пакетной оценки.")
+            conversation_ids = list(st.session_state.get("uploaded_conversation_ids") or [])
+            if not conversation_ids:
+                group_payload, list_error = api.request(
+                    "GET", "/api/conversations", params={"group": group_for_evaluation}
+                )
+                if _show_error(list_error):
+                    return
+                if not isinstance(group_payload, list):
+                    st.error("API вернул неожиданный формат списка диалогов.")
+                    return
+                conversation_ids = [
+                    str(item["conversation_id"])
+                    for item in group_payload
+                    if isinstance(item, dict) and item.get("conversation_id")
+                ]
+
+            if not conversation_ids:
+                st.info("В выбранной группе нет диалогов для оценки.")
                 return
 
             st.session_state["evaluation_runs"] = evaluation_runs + 1
             if st.session_state["evaluation_runs"] >= MAX_EVALUATION_RUNS:
                 st.warning("Достигнут лимит: в демо-режиме доступно не более 3 запусков оценки за сессию.")
-            batch_id = payload["batch_id"]
-            st.caption(f"Задача: {batch_id}")
-            progress_bar = st.progress(0, text="Ожидание пакетной оценки…")
-            status_area = st.empty()
-            while True:
-                status, poll_error = api.request("GET", f"/api/batches/{batch_id}")
-                if _show_error(poll_error):
-                    status_area.error("Опрос задачи остановлен.")
-                    break
-                if not isinstance(status, dict):
-                    st.error("API вернул неожиданный статус пакетной задачи.")
-                    break
 
-                total = status.get("total") or 0
-                processed = status.get("processed") or 0
-                fraction = min(processed / total, 1.0) if total else (1.0 if status.get("status") == "completed" else 0.0)
+            total = len(conversation_ids)
+            progress_bar = st.progress(0, text=f"Запуск оценки: 0/{total}")
+            status_area = st.empty()
+            errors: list[dict[str, str]] = []
+            succeeded = 0
+
+            for index, cid in enumerate(conversation_ids, start=1):
                 progress_bar.progress(
-                    fraction,
-                    text=f"{status.get('status', 'unknown')}: {processed}/{total}",
+                    (index - 1) / total,
+                    text=f"Оценка {index}/{total}: {cid}",
                 )
-                if status.get("status") in {"completed", "failed"}:
-                    if status["status"] == "completed":
-                        status_area.success(
-                            f"Оценка завершена. Ошибок: {status.get('failed_count', 0)}."
-                        )
-                    else:
-                        status_area.error(status.get("error") or "Пакетная оценка завершилась с ошибкой.")
-                    if status.get("errors"):
-                        st.dataframe(pd.DataFrame(status["errors"]), use_container_width=True)
-                    break
-                time.sleep(2)
+                _, eval_error = api.request(
+                    "POST",
+                    "/api/evaluate",
+                    json={"conversation_id": cid},
+                    timeout=90,
+                )
+                if eval_error:
+                    errors.append({"conversation_id": cid, "error": eval_error})
+                else:
+                    succeeded += 1
+                progress_bar.progress(
+                    index / total,
+                    text=f"Обработано {index}/{total}",
+                )
+
+            if not errors:
+                status_area.success(f"Оценка завершена: успешно {succeeded} из {total}.")
+            elif succeeded == 0:
+                status_area.error(f"Не удалось оценить ни один диалог (ошибок: {len(errors)}).")
+            else:
+                status_area.warning(
+                    f"Оценка завершена частично: успешно {succeeded} из {total}, ошибок: {len(errors)}."
+                )
+            if errors:
+                st.dataframe(pd.DataFrame(errors), use_container_width=True, hide_index=True)
 
 
 def _conversation_browser(api: APIClient) -> None:
@@ -224,6 +241,9 @@ def _conversation_browser(api: APIClient) -> None:
         return
 
     frame = pd.DataFrame(conversations)
+    for column in ("conversation_id", "group_id", "channel", "total", "preview"):
+        if column not in frame.columns:
+            frame[column] = None
     first, second, third = st.columns(3)
     group_options = ["Все"] + sorted(frame["group_id"].dropna().astype(str).unique().tolist())
     channel_options = ["Все"] + sorted(frame["channel"].dropna().astype(str).unique().tolist())

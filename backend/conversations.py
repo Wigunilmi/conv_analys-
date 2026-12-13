@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from .cqa.pii import mask_conversation_pii
 from .database import connect
 from .evaluations import evaluation_view
 from .groups import save_group
@@ -215,11 +216,12 @@ async def upload_conversations(
     except DatasetParseError as exc:
         return JSONResponse(status_code=exc.status, content={"error": exc.message})
     resolved_group = (group_id or "").strip() or f"upload_{uuid4().hex[:8]}"
-    loaded = await run_in_threadpool(save_group, request.app.state.database_path, resolved_group, records)
+    masked_records = [mask_conversation_pii(record) for record in records]
+    loaded = await run_in_threadpool(save_group, request.app.state.database_path, resolved_group, masked_records)
     return {
         "loaded": loaded,
         "group_id": resolved_group,
-        "conversation_ids": [record["conversation_id"] for record in records],
+        "conversation_ids": [record["conversation_id"] for record in masked_records],
     }
 
 
